@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Threat Intelligence Checker</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="https://www.gstatic.com/charts/loader.js"></script>
+</head>
+<body>
+  <main class="container">
+    <header class="top-bar">
+      <div>
+        <h1>Threat Intelligence Checker</h1>
+        <p class="subtitle">Check public IPs, domains, URL hostnames, or SHA-256 hashes with open ports, dated history, and map view.</p>
+      </div>
+      <div class="date-pill">
+        <span class="pill-label">Today</span>
+        <strong id="today-date">--</strong>
+      </div>
+    </header>
+
+    <section class="card">
+      <form id="check-form" class="check-form">
+        <input
+          type="text"
+          id="indicator-input"
+          placeholder="e.g. 8.8.8.8, https://example.com/page, or SHA-256 hash"
+          autocomplete="off"
+          required
+        >
+        <button type="submit" id="check-btn">Check</button>
+      </form>
+      <p id="status-message" class="status-message hidden"></p>
+    </section>
+
+    <section id="report-section" class="card hidden">
+      <div class="section-head">
+        <div>
+          <h2 id="report-title">Result</h2>
+          <p id="report-meta" class="muted"></p>
+        </div>
+        <span id="report-badge" class="badge">--</span>
+      </div>
+      <p id="report-note" class="note-box hidden"></p>
+      <div class="summary-strip">
+        <div><span class="label">Score</span><strong id="report-score">0</strong></div>
+        <div><span class="label">Country</span><strong id="report-country">--</strong></div>
+        <div><span class="label">Location</span><strong id="report-geo">Unknown</strong></div>
+        <div><span class="label">Open Ports</span><strong id="report-ports">None</strong></div>
+        <div><span class="label">Known CVEs</span><strong id="report-vulns">None</strong></div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Source</th>
+              <th>Status</th>
+              <th>Score</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody id="report-table-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>Indicator Map</h2>
+          <p id="map-caption" class="muted">Loading locations from checked IPs and domains...</p>
+        </div>
+      </div>
+      <div id="geo-map" class="map-box"></div>
+      <div id="country-chips" class="chip-row"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head wrap">
+        <div>
+          <h2>Calendar &amp; Check History</h2>
+          <p class="muted">Continuous check saves every lookup with its date and refreshes saved items automatically.</p>
+        </div>
+        <button type="button" id="recheck-btn" class="btn-secondary">Re-check Saved Items</button>
+      </div>
+
+      <div class="status-grid">
+        <div class="stat-tile">
+          <span class="label">Last Checked</span>
+          <strong id="last-checked">Never</strong>
+        </div>
+        <div class="stat-tile">
+          <span class="label">Next Auto-Check</span>
+          <strong id="next-recheck">--</strong>
+        </div>
+        <div class="stat-tile">
+          <span class="label">Continuous Status</span>
+          <strong id="recheck-status">Idle</strong>
+        </div>
+      </div>
+
+      <div class="calendar-bar">
+        <label for="date-filter" class="label">Filter by date:</label>
+        <input type="date" id="date-filter">
+        <button type="button" id="show-all-btn" class="btn-ghost">All Dates</button>
+        <span id="history-count" class="muted">0 record(s)</span>
+      </div>
+
+      <div id="available-dates" class="chip-row"></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Date / Time</th>
+              <th>Indicator</th>
+              <th>Type</th>
+              <th>Status</th>
+              <th>Score</th>
+              <th>Open Ports</th>
+              <th>Country</th>
+            </tr>
+          </thead>
+          <tbody id="history-body">
+            <tr>
+              <td colspan="7" class="empty-cell">No checks saved yet.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
