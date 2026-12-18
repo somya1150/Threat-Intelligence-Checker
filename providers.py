@@ -193,7 +193,7 @@ async def _check_safebrowsing(client: httpx.AsyncClient, domain: str) -> dict[st
         if resp.status_code == 429:
             return {"source": "Google Safe Browsing", "status": "Unavailable", "flagged": False, "points": 0, "detail": "Rate limit reached (HTTP 429)"}
         if resp.status_code in (400, 401, 403):
-            return {"source": "Google Safe Browsing", "status": "Unavailable", "flagged": False, "points": 0, "detail": f"Key/request rejected (HTTP {resp.status_code})"}
+            return {"source": "Google Safe Browsing", "status": "Unavailable", "flagged": False, "points": 0, "detail": f"HTTP {resp.status_code}: " + " ".join(resp.text.split())[:200]}
         resp.raise_for_status()
         matches = resp.json().get("matches", [])
         if matches:

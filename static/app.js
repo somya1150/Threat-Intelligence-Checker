@@ -92,10 +92,10 @@ const map = L.map("overviewMap", {
   maxBounds: [[-85, -180], [85, 180]],
   maxBoundsViscosity: 1.0,
 }).setView([20, 10], 2);
-L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 18,
   noWrap: true,
-  attribution: "&copy; OpenStreetMap &copy; CARTO",
+  attribution: "&copy; OpenStreetMap contributors",
 }).addTo(map);
 const markersLayer = L.layerGroup().addTo(map);
 

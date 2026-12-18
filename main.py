@@ -190,14 +190,29 @@ async def api_feeds_pull(payload: PullRequest):
 
     pulled: list[dict[str, Any]] = []
     try:
-        async with httpx.AsyncClient(timeout=25.0) as client:
+        owner, repo, _ = feeds.FEED_REPOS[ft]
+        use_api_fallback = False
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(45.0, connect=12.0),
+            follow_redirects=True,
+        ) as client:
             discovered = await feeds.discover_feeds(client, ft)
             if not discovered:
                 raise HTTPException(status_code=404, detail=f"No feed files found for {ft}.")
             _latest_remote_cache[ft] = discovered[0]
             for idx, entry in enumerate(discovered[:pull_days]):
-                raw_resp = await client.get(entry["raw_url"], headers=feeds._gh_headers())
-                raw_resp.raise_for_status()
+                raw_resp = None
+                if not use_api_fallback:
+                    try:
+                        raw_resp = await client.get(entry["raw_url"], headers=feeds._gh_headers())
+                        raw_resp.raise_for_status()
+                    except httpx.RequestError:
+                        use_api_fallback = True
+                if use_api_fallback or raw_resp is None:
+                    api_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{entry['path']}?ref=main"
+                    raw_headers = {**feeds._gh_headers(), "Accept": "application/vnd.github.raw+json"}
+                    raw_resp = await client.get(api_url, headers=raw_headers)
+                    raw_resp.raise_for_status()
                 items = feeds.parse_feed_text(raw_resp.text, ft, limit=limit)
                 file_date = entry["file_date"] or db.utc_now().strftime("%Y-%m-%d")
                 summary = db.upsert_feed_and_iocs(
