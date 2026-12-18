@@ -12,9 +12,9 @@ import tldextract
 EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
 
 FEED_REPOS = {
-    "ip": ("criminalip", "C2-Daily-Feed"),
-    "domain": ("criminalip", "Daily-Mal-Phishing"),
-    "hash": ("amitambekar510", "Malicious-Hash-Threat-List"),
+    "ip": ("criminalip", "C2-Daily-Feed", "Criminal IP C2 Daily"),
+    "domain": ("criminalip", "Daily-Mal-Phishing", "Criminal IP Phishing"),
+    "hash": ("amitambekar510", "Malicious-Hash-Threat-List", "Malicious Hash List"),
 }
 
 DATE_CSV_RE = re.compile(r"(?:^|/)(\d{4}-\d{2}-\d{2})\.(?:csv|txt)$", re.IGNORECASE)
@@ -27,7 +27,7 @@ DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.
 def _gh_headers() -> dict[str, str]:
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "Threat-Intelligence-Checker/1.0",
+        "User-Agent": "Threat-Intelligence-Checker/2.0",
     }
     token = os.getenv("GITHUB_TOKEN", "").strip()
     if token:
@@ -36,7 +36,7 @@ def _gh_headers() -> dict[str, str]:
 
 
 def normalize_ioc(raw_value: str) -> tuple[str, str, str | None]:
-    val = raw_value.strip().strip('"').strip("'")
+    val = (raw_value or "").strip().strip('"').strip("'")
     if not val:
         raise ValueError("Input cannot be empty.")
 
@@ -94,7 +94,7 @@ def compute_group_key(ioc: str, ioc_type: str) -> str:
 async def discover_feeds(client: httpx.AsyncClient, feed_type: str) -> list[dict[str, str]]:
     if feed_type not in FEED_REPOS:
         raise ValueError(f"Unsupported feed_type: {feed_type}")
-    owner, repo = FEED_REPOS[feed_type]
+    owner, repo, source_name = FEED_REPOS[feed_type]
     url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/main?recursive=1"
     resp = await client.get(url, headers=_gh_headers())
     resp.raise_for_status()
@@ -110,7 +110,12 @@ async def discover_feeds(client: httpx.AsyncClient, feed_type: str) -> list[dict
             if m:
                 file_date = m.group(1)
                 raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/main/{path}"
-                discovered.append({"path": path, "file_date": file_date, "raw_url": raw_url})
+                discovered.append({
+                    "path": path,
+                    "file_date": file_date,
+                    "raw_url": raw_url,
+                    "source_name": source_name,
+                })
         discovered.sort(key=lambda x: (x["file_date"], x["path"]), reverse=True)
     else:
         for item in tree:
@@ -120,7 +125,12 @@ async def discover_feeds(client: httpx.AsyncClient, feed_type: str) -> list[dict
             m = HASH_PART_RE.search(path)
             if m:
                 raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/main/{path}"
-                discovered.append({"path": path, "file_date": "", "raw_url": raw_url})
+                discovered.append({
+                    "path": path,
+                    "file_date": "",
+                    "raw_url": raw_url,
+                    "source_name": source_name,
+                })
         discovered.sort(key=lambda x: x["path"], reverse=True)
     return discovered
 
@@ -139,13 +149,12 @@ def parse_feed_text(text: str, feed_type: str, limit: int) -> list[dict[str, Any
     items: list[dict[str, Any]] = []
 
     if feed_type in ("ip", "domain"):
-        reader = csv.reader(io.StringIO(text))
-        rows = list(reader)
+        rows = list(csv.reader(io.StringIO(text)))
         header_idx: dict[str, int] = {}
         start = 0
         if rows:
             lowered = [c.strip().lower() for c in rows[0]]
-            if any(k in lowered for k in ("ip", "url", "domain", "host", "indicator", "country")):
+            if any(k in lowered for k in ("ip", "url", "domain", "host", "indicator", "country", "target c2")):
                 header_idx = {name: i for i, name in enumerate(lowered)}
                 start = 1
 
@@ -155,6 +164,7 @@ def parse_feed_text(text: str, feed_type: str, limit: int) -> list[dict[str, Any
             raw_val = ""
             fb_country = ""
             fb_ports: list[int] = []
+            fb_c2_tag = ""
 
             if header_idx:
                 for key in ("ip", "url", "domain", "host", "indicator"):
@@ -170,6 +180,11 @@ def parse_feed_text(text: str, feed_type: str, limit: int) -> list[dict[str, Any
                     if key in header_idx and header_idx[key] < len(row):
                         fb_ports = _parse_ports(row[header_idx[key]])
                         break
+                for key in ("target c2", "target_c2", "c2_tag", "c2", "family", "malware", "tag", "category"):
+                    if key in header_idx and header_idx[key] < len(row):
+                        fb_c2_tag = row[header_idx[key]].strip()
+                        if fb_c2_tag:
+                            break
             else:
                 raw_val = row[0].strip()
 
@@ -192,6 +207,7 @@ def parse_feed_text(text: str, feed_type: str, limit: int) -> list[dict[str, Any
                 "group_key": compute_group_key(ioc, ioc_type),
                 "fallback_country": fb_country if len(fb_country) == 2 and fb_country.isalpha() else "",
                 "fallback_ports": fb_ports,
+                "c2_tag": fb_c2_tag,
             })
             if len(items) >= limit:
                 break
@@ -210,6 +226,7 @@ def parse_feed_text(text: str, feed_type: str, limit: int) -> list[dict[str, Any
                 "group_key": compute_group_key(h, "hash"),
                 "fallback_country": "",
                 "fallback_ports": [],
+                "c2_tag": "",
             })
             if len(items) >= limit:
                 break

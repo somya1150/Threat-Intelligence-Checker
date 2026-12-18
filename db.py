@@ -18,12 +18,34 @@ def utc_iso(dt: datetime | None = None) -> str:
     return (dt or utc_now()).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _jload(raw: str | None, fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return fallback
+
+
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=15, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
     return conn
+
+
+def _hydrate_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(row)
+    d["open_ports"] = _jload(d.pop("open_ports_json", "[]"), [])
+    d["vulns"] = _jload(d.pop("vulns_json", "[]"), [])
+    d["engines"] = _jload(d.pop("engines_json", "[]"), [])
+    d["meta"] = _jload(d.pop("meta_json", "{}"), {})
+    if not d.get("priority"):
+        d["priority"] = d.get("risk") or "Pending"
+    if d.get("score_100") is None:
+        d["score_100"] = d["meta"].get("score_100", 0)
+    return d
 
 
 def init_db() -> None:
@@ -34,10 +56,12 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 feed_type TEXT NOT NULL,
                 feed_path TEXT NOT NULL,
+                source_name TEXT NOT NULL DEFAULT '',
                 file_date TEXT NOT NULL,
                 raw_url TEXT NOT NULL,
                 total_count INTEGER NOT NULL DEFAULT 0,
                 scanned_count INTEGER NOT NULL DEFAULT 0,
+                critical_count INTEGER NOT NULL DEFAULT 0,
                 high_count INTEGER NOT NULL DEFAULT 0,
                 medium_count INTEGER NOT NULL DEFAULT 0,
                 low_count INTEGER NOT NULL DEFAULT 0,
@@ -50,16 +74,21 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 feed_type TEXT NOT NULL,
                 feed_path TEXT NOT NULL,
+                source_name TEXT NOT NULL DEFAULT '',
                 file_date TEXT NOT NULL,
                 seq_index INTEGER NOT NULL DEFAULT 0,
                 ioc TEXT NOT NULL,
                 ioc_type TEXT NOT NULL,
                 group_key TEXT NOT NULL,
+                c2_tag TEXT NOT NULL DEFAULT '',
                 scan_status TEXT NOT NULL DEFAULT 'pending',
                 risk TEXT,
+                priority TEXT,
+                score_100 INTEGER NOT NULL DEFAULT 0,
                 flag_count INTEGER NOT NULL DEFAULT 0,
                 valid_scan INTEGER NOT NULL DEFAULT 0,
                 engines_json TEXT NOT NULL DEFAULT '[]',
+                meta_json TEXT NOT NULL DEFAULT '{}',
                 cache_hit INTEGER NOT NULL DEFAULT 0,
                 cached_from TEXT,
                 country_code TEXT NOT NULL DEFAULT '',
@@ -74,17 +103,42 @@ def init_db() -> None:
                 UNIQUE(feed_type, feed_path, ioc)
             );
 
-            CREATE INDEX IF NOT EXISTS idx_iocs_pending ON iocs(scan_status, seq_index, id);
-            CREATE INDEX IF NOT EXISTS idx_iocs_group ON iocs(group_key, scan_status, cache_hit, valid_scan, scanned_at);
-            CREATE INDEX IF NOT EXISTS idx_iocs_feed ON iocs(feed_type, feed_path, risk);
-            CREATE INDEX IF NOT EXISTS idx_iocs_date ON iocs(feed_type, file_date);
-
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts TEXT NOT NULL,
                 tag TEXT NOT NULL,
                 message TEXT NOT NULL
             );
+            """
+        )
+
+        # Auto-migrate older databases cleanly
+        f_cols = {r["name"] for r in conn.execute("PRAGMA table_info(feeds)").fetchall()}
+        if "source_name" not in f_cols:
+            conn.execute("ALTER TABLE feeds ADD COLUMN source_name TEXT NOT NULL DEFAULT ''")
+        if "critical_count" not in f_cols:
+            conn.execute("ALTER TABLE feeds ADD COLUMN critical_count INTEGER NOT NULL DEFAULT 0")
+
+        i_cols = {r["name"] for r in conn.execute("PRAGMA table_info(iocs)").fetchall()}
+        if "source_name" not in i_cols:
+            conn.execute("ALTER TABLE iocs ADD COLUMN source_name TEXT NOT NULL DEFAULT ''")
+        if "c2_tag" not in i_cols:
+            conn.execute("ALTER TABLE iocs ADD COLUMN c2_tag TEXT NOT NULL DEFAULT ''")
+        if "priority" not in i_cols:
+            conn.execute("ALTER TABLE iocs ADD COLUMN priority TEXT")
+            conn.execute("UPDATE iocs SET priority = risk WHERE priority IS NULL AND risk IS NOT NULL")
+        if "score_100" not in i_cols:
+            conn.execute("ALTER TABLE iocs ADD COLUMN score_100 INTEGER NOT NULL DEFAULT 0")
+        if "meta_json" not in i_cols:
+            conn.execute("ALTER TABLE iocs ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'")
+
+        conn.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_iocs_pending ON iocs(scan_status, id);
+            CREATE INDEX IF NOT EXISTS idx_iocs_group ON iocs(group_key, scan_status, cache_hit, valid_scan, scanned_at);
+            CREATE INDEX IF NOT EXISTS idx_iocs_feed ON iocs(feed_type, feed_path, risk);
+            CREATE INDEX IF NOT EXISTS idx_iocs_date ON iocs(feed_type, file_date);
+            CREATE INDEX IF NOT EXISTS idx_iocs_val ON iocs(ioc);
             """
         )
 
@@ -97,60 +151,82 @@ def log_event(tag: str, message: str) -> None:
             (ts, tag.upper(), message),
         )
         conn.execute(
-            "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 200)"
+            "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 250)"
         )
 
 
 def upsert_feed_and_iocs(
     feed_type: str,
     feed_path: str,
+    source_name: str,
     file_date: str,
     raw_url: str,
     items: list[dict[str, Any]],
+    mark_active: bool = True,
 ) -> dict[str, Any]:
     now_s = utc_iso()
     inserted = 0
     with _lock, _connect() as conn:
-        conn.execute(
-            "UPDATE feeds SET is_active = 0 WHERE feed_type = ? AND feed_path != ?",
-            (feed_type, feed_path),
-        )
+        if mark_active:
+            conn.execute(
+                "UPDATE feeds SET is_active = 0 WHERE feed_type = ? AND feed_path != ?",
+                (feed_type, feed_path),
+            )
         conn.execute(
             """
-            INSERT INTO feeds (feed_type, feed_path, file_date, raw_url, is_active, pulled_at)
-            VALUES (?, ?, ?, ?, 1, ?)
+            INSERT INTO feeds (feed_type, feed_path, source_name, file_date, raw_url, is_active, pulled_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(feed_type, feed_path) DO UPDATE SET
-                is_active = 1,
+                source_name = excluded.source_name,
+                is_active = CASE WHEN excluded.is_active = 1 THEN 1 ELSE feeds.is_active END,
                 pulled_at = excluded.pulled_at,
                 raw_url = excluded.raw_url
             """,
-            (feed_type, feed_path, file_date, raw_url, now_s),
+            (feed_type, feed_path, source_name, file_date, raw_url, 1 if mark_active else 0, now_s),
         )
         for idx, item in enumerate(items, start=1):
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO iocs (
-                    feed_type, feed_path, file_date, seq_index, ioc, ioc_type, group_key,
-                    scan_status, country_code, open_ports_json
+                    feed_type, feed_path, source_name, file_date, seq_index,
+                    ioc, ioc_type, group_key, c2_tag, scan_status,
+                    country_code, open_ports_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                 """,
                 (
                     feed_type,
                     feed_path,
+                    source_name,
                     file_date,
                     idx,
                     item["ioc"],
                     item["ioc_type"],
                     item["group_key"],
+                    item.get("c2_tag", ""),
                     item.get("fallback_country", ""),
                     json.dumps(item.get("fallback_ports", [])),
                 ),
             )
             if cur.rowcount == 1:
                 inserted += 1
+            elif item.get("c2_tag"):
+                conn.execute(
+                    """
+                    UPDATE iocs SET c2_tag = ?, source_name = ?
+                    WHERE feed_type = ? AND feed_path = ? AND ioc = ? AND c2_tag = ''
+                    """,
+                    (item["c2_tag"], source_name, feed_type, feed_path, item["ioc"]),
+                )
         _recompute_feed_counts_conn(conn, feed_type, feed_path)
-    return {"feed_type": feed_type, "feed_path": feed_path, "file_date": file_date, "inserted": inserted, "parsed": len(items)}
+    return {
+        "feed_type": feed_type,
+        "feed_path": feed_path,
+        "source_name": source_name,
+        "file_date": file_date,
+        "inserted": inserted,
+        "parsed": len(items),
+    }
 
 
 def _recompute_feed_counts_conn(conn: sqlite3.Connection, feed_type: str, feed_path: str) -> None:
@@ -161,6 +237,7 @@ def _recompute_feed_counts_conn(conn: sqlite3.Connection, feed_type: str, feed_p
         SELECT
             COUNT(*) AS total_cnt,
             SUM(CASE WHEN scan_status = 'scanned' THEN 1 ELSE 0 END) AS scanned_cnt,
+            SUM(CASE WHEN scan_status = 'scanned' AND priority = 'Critical' THEN 1 ELSE 0 END) AS crit_cnt,
             SUM(CASE WHEN scan_status = 'scanned' AND risk = 'High' THEN 1 ELSE 0 END) AS high_cnt,
             SUM(CASE WHEN scan_status = 'scanned' AND risk = 'Medium' THEN 1 ELSE 0 END) AS med_cnt,
             SUM(CASE WHEN scan_status = 'scanned' AND risk = 'Low' THEN 1 ELSE 0 END) AS low_cnt
@@ -172,12 +249,14 @@ def _recompute_feed_counts_conn(conn: sqlite3.Connection, feed_type: str, feed_p
     conn.execute(
         """
         UPDATE feeds
-        SET total_count = ?, scanned_count = ?, high_count = ?, medium_count = ?, low_count = ?
+        SET total_count = ?, scanned_count = ?, critical_count = ?,
+            high_count = ?, medium_count = ?, low_count = ?
         WHERE feed_type = ? AND feed_path = ?
         """,
         (
             row["total_cnt"] or 0,
             row["scanned_cnt"] or 0,
+            row["crit_cnt"] or 0,
             row["high_cnt"] or 0,
             row["med_cnt"] or 0,
             row["low_cnt"] or 0,
@@ -206,6 +285,22 @@ def get_cached_group(group_key: str) -> dict[str, Any] | None:
         return dict(row) if row else None
 
 
+def find_feed_sightings(ioc: str) -> list[dict[str, Any]]:
+    with _lock, _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT i.source_name, i.feed_path, i.file_date, i.c2_tag, f.pulled_at
+            FROM iocs i
+            LEFT JOIN feeds f ON i.feed_type = f.feed_type AND i.feed_path = f.feed_path
+            WHERE i.ioc = ? AND i.feed_type != 'manual'
+            ORDER BY i.file_date DESC, i.id DESC
+            LIMIT 6
+            """,
+            (ioc,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
 def count_hashes_scanned_today_utc() -> int:
     start_of_day = utc_now().strftime("%Y-%m-%dT00:00:00Z")
     with _lock, _connect() as conn:
@@ -227,17 +322,21 @@ def get_next_pending_ioc(skip_hashes: bool = False) -> dict[str, Any] | None:
         if skip_hashes:
             row = conn.execute(
                 """
-                SELECT * FROM iocs
-                WHERE scan_status = 'pending' AND ioc_type != 'hash'
-                ORDER BY id ASC LIMIT 1
+                SELECT i.*, f.pulled_at AS feed_imported_at
+                FROM iocs i
+                LEFT JOIN feeds f ON i.feed_type = f.feed_type AND i.feed_path = f.feed_path
+                WHERE i.scan_status = 'pending' AND i.ioc_type != 'hash'
+                ORDER BY i.file_date DESC, i.id ASC LIMIT 1
                 """
             ).fetchone()
         else:
             row = conn.execute(
                 """
-                SELECT * FROM iocs
-                WHERE scan_status = 'pending'
-                ORDER BY id ASC LIMIT 1
+                SELECT i.*, f.pulled_at AS feed_imported_at
+                FROM iocs i
+                LEFT JOIN feeds f ON i.feed_type = f.feed_type AND i.feed_path = f.feed_path
+                WHERE i.scan_status = 'pending'
+                ORDER BY i.file_date DESC, i.id ASC LIMIT 1
                 """
             ).fetchone()
         return dict(row) if row else None
@@ -245,23 +344,29 @@ def get_next_pending_ioc(skip_hashes: bool = False) -> dict[str, Any] | None:
 
 def update_scanned_ioc(row_id: int, feed_type: str, feed_path: str, result: dict[str, Any]) -> None:
     now_s = utc_iso()
+    meta = result.get("meta") or {}
     with _lock, _connect() as conn:
         existing = conn.execute(
-            "SELECT country_code, open_ports_json FROM iocs WHERE id = ?",
+            "SELECT country_code, open_ports_json, c2_tag FROM iocs WHERE id = ?",
             (row_id,),
         ).fetchone()
         cc = (result.get("country_code") or (existing["country_code"] if existing else "") or "").upper()
         ports = result.get("open_ports")
         if not ports and existing:
-            ports = json.loads(existing["open_ports_json"] or "[]")
+            ports = _jload(existing["open_ports_json"], [])
+        c2_tag = result.get("c2_tag") or (existing["c2_tag"] if existing else "") or ""
+
         conn.execute(
             """
             UPDATE iocs SET
                 scan_status = 'scanned',
                 risk = ?,
+                priority = ?,
+                score_100 = ?,
                 flag_count = ?,
                 valid_scan = ?,
                 engines_json = ?,
+                meta_json = ?,
                 cache_hit = ?,
                 cached_from = ?,
                 country_code = ?,
@@ -271,14 +376,18 @@ def update_scanned_ioc(row_id: int, feed_type: str, feed_path: str, result: dict
                 lon = ?,
                 open_ports_json = ?,
                 vulns_json = ?,
+                c2_tag = ?,
                 scanned_at = ?
             WHERE id = ?
             """,
             (
                 result["risk"],
-                result["flag_count"],
+                result.get("priority", result["risk"]),
+                int(meta.get("score_100", 0)),
+                int(result["flag_count"]),
                 1 if result.get("valid_scan", True) else 0,
                 json.dumps(result.get("engines", [])),
+                json.dumps(meta),
                 1 if result.get("cache_hit") else 0,
                 result.get("cached_from"),
                 cc,
@@ -288,6 +397,7 @@ def update_scanned_ioc(row_id: int, feed_type: str, feed_path: str, result: dict
                 result.get("lon"),
                 json.dumps(ports or []),
                 json.dumps(result.get("vulns") or []),
+                c2_tag,
                 now_s,
                 row_id,
             ),
@@ -304,21 +414,31 @@ def save_manual_check(
 ) -> dict[str, Any]:
     now_s = utc_iso()
     today_s = utc_now().strftime("%Y-%m-%d")
+    meta = result.get("meta") or {}
+    c2_tag = result.get("c2_tag") or ""
     with _lock, _connect() as conn:
         conn.execute(
             """
             INSERT INTO iocs (
-                feed_type, feed_path, file_date, seq_index, ioc, ioc_type, group_key,
-                scan_status, risk, flag_count, valid_scan, engines_json, cache_hit, cached_from,
-                country_code, region, city, lat, lon, open_ports_json, vulns_json, note, scanned_at
+                feed_type, feed_path, source_name, file_date, seq_index,
+                ioc, ioc_type, group_key, c2_tag, scan_status,
+                risk, priority, score_100, flag_count, valid_scan,
+                engines_json, meta_json, cache_hit, cached_from,
+                country_code, region, city, lat, lon,
+                open_ports_json, vulns_json, note, scanned_at
             )
-            VALUES ('manual', 'manual', ?, 0, ?, ?, ?, 'scanned', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ('manual', 'manual', 'Manual Scan', ?, 0, ?, ?, ?, ?, 'scanned',
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(feed_type, feed_path, ioc) DO UPDATE SET
                 file_date = excluded.file_date,
+                c2_tag = excluded.c2_tag,
                 risk = excluded.risk,
+                priority = excluded.priority,
+                score_100 = excluded.score_100,
                 flag_count = excluded.flag_count,
                 valid_scan = excluded.valid_scan,
                 engines_json = excluded.engines_json,
+                meta_json = excluded.meta_json,
                 cache_hit = excluded.cache_hit,
                 cached_from = excluded.cached_from,
                 country_code = excluded.country_code,
@@ -336,10 +456,14 @@ def save_manual_check(
                 ioc,
                 ioc_type,
                 group_key,
+                c2_tag,
                 result["risk"],
-                result["flag_count"],
+                result.get("priority", result["risk"]),
+                int(meta.get("score_100", 0)),
+                int(result["flag_count"]),
                 1 if result.get("valid_scan", True) else 0,
                 json.dumps(result.get("engines", [])),
+                json.dumps(meta),
                 1 if result.get("cache_hit") else 0,
                 result.get("cached_from"),
                 (result.get("country_code") or "").upper(),
@@ -353,14 +477,14 @@ def save_manual_check(
                 now_s,
             ),
         )
-    return {
-        "ioc": ioc,
-        "ioc_type": ioc_type,
-        "group_key": group_key,
-        "note": note,
-        "scanned_at": now_s,
-        **result,
-    }
+        row = conn.execute(
+            "SELECT * FROM iocs WHERE feed_type = 'manual' AND feed_path = 'manual' AND ioc = ?",
+            (ioc,),
+        ).fetchone()
+    hydrated = _hydrate_row(row)
+    sightings = meta.get("feed_sightings") or []
+    hydrated["feed_imported_at"] = sightings[0].get("pulled_at") if sightings else None
+    return hydrated
 
 
 def get_feeds(feed_type: str | None = None) -> list[dict[str, Any]]:
@@ -386,6 +510,156 @@ def get_active_feed(feed_type: str) -> dict[str, Any] | None:
         return dict(row) if row else None
 
 
+def get_ioc_by_id(row_id: int) -> dict[str, Any] | None:
+    with _lock, _connect() as conn:
+        row = conn.execute(
+            """
+            SELECT i.*, f.pulled_at AS feed_imported_at
+            FROM iocs i
+            LEFT JOIN feeds f ON i.feed_type = f.feed_type AND i.feed_path = f.feed_path
+            WHERE i.id = ?
+            """,
+            (row_id,),
+        ).fetchone()
+        return _hydrate_row(row) if row else None
+
+
+def get_overview_data(
+    feed_type: str = "ip",
+    days: int = 7,
+    month: str | None = None,
+    date_filter: str | None = None,
+) -> dict[str, Any]:
+    target_month = month or utc_now().strftime("%Y-%m")
+    with _lock, _connect() as conn:
+        # Global KPI counts across all pulled feeds
+        totals_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_rows,
+                COUNT(DISTINCT ioc) AS unique_all,
+                COUNT(DISTINCT CASE WHEN ioc_type = 'ip' THEN ioc END) AS ip_cnt,
+                COUNT(DISTINCT CASE WHEN ioc_type = 'domain' THEN ioc END) AS domain_cnt,
+                COUNT(DISTINCT CASE WHEN ioc_type = 'hash' THEN ioc END) AS hash_cnt,
+                MAX(scanned_at) AS last_scanned
+            FROM iocs
+            WHERE feed_type != 'manual'
+            """
+        ).fetchone()
+        feeds_count = int(conn.execute("SELECT COUNT(*) AS cnt FROM feeds").fetchone()["cnt"] or 0)
+
+        # Build Repeat IPs time series ("Seen the day before")
+        series_type = feed_type if feed_type in ("ip", "domain", "hash") else "ip"
+        pair_rows = conn.execute(
+            """
+            SELECT DISTINCT file_date, ioc
+            FROM iocs
+            WHERE feed_type = ? AND file_date != ''
+            ORDER BY file_date ASC
+            """,
+            (series_type,),
+        ).fetchall()
+        by_date: dict[str, set[str]] = {}
+        for r in pair_rows:
+            by_date.setdefault(r["file_date"], set()).add(r["ioc"])
+        seen_prev: set[str] = set()
+        series_all: list[dict[str, Any]] = []
+        for dt in sorted(by_date.keys()):
+            day_set = by_date[dt]
+            repeats = len(day_set & seen_prev)
+            series_all.append({"file_date": dt, "total": len(day_set), "repeats": repeats})
+            seen_prev |= day_set
+        repeat_series = series_all[-max(1, min(days, 30)):]
+
+        # Filtered scope for countries, C2 tags, markers
+        scope_clauses = ["feed_type != 'manual'"]
+        scope_params: list[Any] = []
+        if feed_type in ("ip", "domain", "hash"):
+            scope_clauses.append("feed_type = ?")
+            scope_params.append(feed_type)
+        if date_filter:
+            scope_clauses.append("file_date = ?")
+            scope_params.append(date_filter)
+        elif days and days > 0 and not date_filter:
+            cutoff_date = (utc_now() - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+            scope_clauses.append("file_date >= ?")
+            scope_params.append(cutoff_date)
+        scope_sql = " AND ".join(scope_clauses)
+
+        c_rows = conn.execute(
+            f"""
+            SELECT country_code, COUNT(*) AS total,
+                   SUM(CASE WHEN priority='Critical' THEN 1 ELSE 0 END) AS critical,
+                   SUM(CASE WHEN risk='High' THEN 1 ELSE 0 END) AS high
+            FROM iocs
+            WHERE {scope_sql} AND country_code != ''
+            GROUP BY country_code
+            ORDER BY total DESC, high DESC, country_code ASC
+            LIMIT 10
+            """,
+            scope_params,
+        ).fetchall()
+
+        t_rows = conn.execute(
+            f"""
+            SELECT c2_tag AS tag, COUNT(*) AS total
+            FROM iocs
+            WHERE {scope_sql} AND c2_tag != ''
+            GROUP BY c2_tag
+            ORDER BY total DESC, c2_tag ASC
+            LIMIT 10
+            """,
+            scope_params,
+        ).fetchall()
+
+        m_rows = conn.execute(
+            f"""
+            SELECT id, ioc, ioc_type, risk, priority, score_100, flag_count,
+                   c2_tag, country_code, region, city, lat, lon
+            FROM iocs
+            WHERE {scope_sql} AND lat IS NOT NULL AND lon IS NOT NULL
+            ORDER BY
+                CASE priority WHEN 'Critical' THEN 1 WHEN 'High' THEN 2 WHEN 'Medium' THEN 3 ELSE 4 END,
+                id DESC
+            LIMIT 300
+            """,
+            scope_params,
+        ).fetchall()
+
+        cal_rows = conn.execute(
+            """
+            SELECT file_date, COUNT(*) AS total,
+                   SUM(CASE WHEN priority='Critical' OR risk='High' THEN 1 ELSE 0 END) AS high_cnt
+            FROM iocs
+            WHERE feed_type != 'manual' AND file_date LIKE ?
+            GROUP BY file_date
+            """,
+            (f"{target_month}-%",),
+        ).fetchall()
+        calendar_days = {
+            r["file_date"]: {"total": int(r["total"] or 0), "high": int(r["high_cnt"] or 0)}
+            for r in cal_rows
+        }
+
+        return {
+            "totals": {
+                "all_indicators": int(totals_row["unique_all"] or 0),
+                "total_rows": int(totals_row["total_rows"] or 0),
+                "ip_count": int(totals_row["ip_cnt"] or 0),
+                "domain_count": int(totals_row["domain_cnt"] or 0),
+                "hash_count": int(totals_row["hash_cnt"] or 0),
+                "feeds_count": feeds_count,
+                "last_scanned": totals_row["last_scanned"],
+            },
+            "repeat_series": repeat_series,
+            "top_countries": [dict(r) for r in c_rows],
+            "top_c2_tags": [dict(r) for r in t_rows],
+            "markers": [dict(r) for r in m_rows],
+            "calendar_days": calendar_days,
+            "month": target_month,
+        }
+
+
 def _resolve_feed_path(conn: sqlite3.Connection, feed_type: str, feed_path: str | None) -> str | None:
     if feed_path:
         return feed_path
@@ -394,59 +668,6 @@ def _resolve_feed_path(conn: sqlite3.Connection, feed_type: str, feed_path: str 
         (feed_type,),
     ).fetchone()
     return row["feed_path"] if row else None
-
-
-def get_map_data(feed_type: str, feed_path: str | None = None) -> dict[str, Any]:
-    with _lock, _connect() as conn:
-        active_path = _resolve_feed_path(conn, feed_type, feed_path)
-        if not active_path:
-            return {"feed_path": None, "markers": [], "top_regions": [], "total_tracked": 0}
-
-        rows = conn.execute(
-            """
-            SELECT ioc, risk, flag_count, country_code, region, city, lat, lon, cache_hit, cached_from
-            FROM iocs
-            WHERE feed_type = ? AND feed_path = ? AND scan_status = 'scanned'
-            """,
-            (feed_type, active_path),
-        ).fetchall()
-
-        total_row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM iocs WHERE feed_type = ? AND feed_path = ?",
-            (feed_type, active_path),
-        ).fetchone()
-
-        markers = []
-        regions: dict[str, dict[str, Any]] = {}
-        for r in rows:
-            cc = (r["country_code"] or "").upper()
-            if cc:
-                bucket = regions.setdefault(cc, {"country_code": cc, "total": 0, "high": 0, "medium": 0, "low": 0})
-                bucket["total"] += 1
-                rk = (r["risk"] or "Low").lower()
-                if rk in ("high", "medium", "low"):
-                    bucket[rk] += 1
-            if r["lat"] is not None and r["lon"] is not None:
-                markers.append({
-                    "ioc": r["ioc"],
-                    "risk": r["risk"] or "Low",
-                    "flag_count": r["flag_count"] or 0,
-                    "country_code": cc,
-                    "region": r["region"],
-                    "city": r["city"],
-                    "lat": r["lat"],
-                    "lon": r["lon"],
-                    "cache_hit": bool(r["cache_hit"]),
-                    "cached_from": r["cached_from"],
-                })
-
-        top_regions = sorted(regions.values(), key=lambda x: (-x["total"], -x["high"], x["country_code"]))[:10]
-        return {
-            "feed_path": active_path,
-            "markers": markers,
-            "top_regions": top_regions,
-            "total_tracked": int(total_row["cnt"] or 0),
-        }
 
 
 def get_kpi_data(feed_type: str, month: str | None = None, feed_path: str | None = None) -> dict[str, Any]:
@@ -516,46 +737,70 @@ def get_kpi_data(feed_type: str, month: str | None = None, feed_path: str | None
 
 
 def get_iocs(
-    feed_type: str,
+    feed_type: str | None = None,
     feed_path: str | None = None,
     risk: str | None = None,
+    priority: str | None = None,
     date_filter: str | None = None,
-    limit: int = 200,
-) -> list[dict[str, Any]]:
+    days: int | None = None,
+    q: str | None = None,
+    scan_status: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
     with _lock, _connect() as conn:
-        clauses = ["feed_type = ?"]
-        params: list[Any] = [feed_type]
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if feed_type and feed_type != "all":
+            clauses.append("i.feed_type = ?")
+            params.append(feed_type)
         if feed_path:
-            clauses.append("feed_path = ?")
+            clauses.append("i.feed_path = ?")
             params.append(feed_path)
         if risk and risk in ("High", "Medium", "Low"):
-            clauses.append("scan_status = 'scanned' AND risk = ?")
+            clauses.append("i.scan_status = 'scanned' AND i.risk = ?")
             params.append(risk)
+        if priority and priority in ("Critical", "High", "Medium", "Low", "Unknown"):
+            clauses.append("i.priority = ?")
+            params.append(priority)
+        if scan_status in ("pending", "scanned"):
+            clauses.append("i.scan_status = ?")
+            params.append(scan_status)
         if date_filter:
-            clauses.append("file_date = ?")
+            clauses.append("i.file_date = ?")
             params.append(date_filter)
-        params.append(max(1, min(limit, 500)))
-        sql = f"""
-            SELECT id, feed_type, feed_path, file_date, ioc, ioc_type, group_key,
-                   scan_status, risk, flag_count, cache_hit, cached_from,
-                   country_code, region, city, open_ports_json, vulns_json, engines_json, scanned_at
-            FROM iocs
-            WHERE {' AND '.join(clauses)}
+        elif days and days > 0:
+            cutoff_date = (utc_now() - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+            clauses.append("i.file_date >= ?")
+            params.append(cutoff_date)
+        if q and q.strip():
+            like = f"%{q.strip()}%"
+            clauses.append("(i.ioc LIKE ? OR i.c2_tag LIKE ? OR i.country_code LIKE ? OR i.source_name LIKE ?)")
+            params.extend([like, like, like, like])
+
+        where_sql = " AND ".join(clauses)
+        total = int(
+            conn.execute(f"SELECT COUNT(*) AS cnt FROM iocs i WHERE {where_sql}", params).fetchone()["cnt"] or 0
+        )
+
+        lim = max(1, min(limit, 500))
+        off = max(0, offset)
+        rows = conn.execute(
+            f"""
+            SELECT i.*, f.pulled_at AS feed_imported_at
+            FROM iocs i
+            LEFT JOIN feeds f ON i.feed_type = f.feed_type AND i.feed_path = f.feed_path
+            WHERE {where_sql}
             ORDER BY
-                CASE risk WHEN 'High' THEN 1 WHEN 'Medium' THEN 2 WHEN 'Low' THEN 3 ELSE 4 END,
-                flag_count DESC,
-                id DESC
-            LIMIT ?
-        """
-        rows = conn.execute(sql, params).fetchall()
-        out = []
-        for r in rows:
-            d = dict(r)
-            d["open_ports"] = json.loads(d.pop("open_ports_json") or "[]")
-            d["vulns"] = json.loads(d.pop("vulns_json") or "[]")
-            d["engines"] = json.loads(d.pop("engines_json") or "[]")
-            out.append(d)
-        return out
+                i.file_date DESC,
+                CASE i.priority WHEN 'Critical' THEN 1 WHEN 'High' THEN 2 WHEN 'Medium' THEN 3 WHEN 'Low' THEN 4 ELSE 5 END,
+                i.score_100 DESC,
+                i.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, lim, off],
+        ).fetchall()
+        return {"items": [_hydrate_row(r) for r in rows], "total": total}
 
 
 def get_telemetry_snapshot() -> dict[str, Any]:
@@ -575,14 +820,15 @@ def get_telemetry_snapshot() -> dict[str, Any]:
             """
         ).fetchone()
         events = conn.execute(
-            "SELECT ts, tag, message FROM events ORDER BY id DESC LIMIT 40"
+            "SELECT ts, tag, message FROM events ORDER BY id DESC LIMIT 50"
         ).fetchall()
         latest = conn.execute(
             """
-            SELECT ioc, ioc_type, risk, flag_count, country_code, cache_hit, cached_from, scanned_at
-            FROM iocs
-            WHERE scan_status = 'scanned' AND feed_type != 'manual'
-            ORDER BY scanned_at DESC LIMIT 12
+            SELECT i.*, f.pulled_at AS feed_imported_at
+            FROM iocs i
+            LEFT JOIN feeds f ON i.feed_type = f.feed_type AND i.feed_path = f.feed_path
+            WHERE i.scan_status = 'scanned' AND i.feed_type != 'manual'
+            ORDER BY i.scanned_at DESC LIMIT 15
             """
         ).fetchall()
         return {
@@ -594,6 +840,6 @@ def get_telemetry_snapshot() -> dict[str, Any]:
             "medium": int(counts["medium"] or 0),
             "low": int(counts["low"] or 0),
             "events": [dict(e) for e in events],
-            "latest": [dict(x) for x in latest],
+            "latest": [_hydrate_row(x) for x in latest],
             "hashes_today_utc": count_hashes_scanned_today_utc(),
         }

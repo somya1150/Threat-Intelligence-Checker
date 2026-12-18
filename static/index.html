@@ -8,194 +8,390 @@
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <div class="layout">
+  <div class="shell">
+    <!-- Left Sidebar -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-sub">CONTINUOUS CTI</div>
-        <div class="brand-title">Threat Checker</div>
+        <div class="brand-mark">THREAT<span>CHECKER</span></div>
+        <div class="brand-sub">CTI OBSERVATORY • 5-ENGINE</div>
       </div>
+
       <nav class="nav">
-        <button id="navDashboard" class="nav-btn active">Dashboard</button>
-        <button id="navManual" class="nav-btn">Manual Scan</button>
+        <button id="navOverview" class="nav-btn active" type="button">Overview</button>
+        <button id="navChecker" class="nav-btn" type="button">IOC Checker</button>
+        <button id="navSearch" class="nav-btn" type="button">Indicator Search</button>
+        <button id="navFeeds" class="nav-btn" type="button">Feed Manager</button>
       </nav>
-      <div class="engine-pill">
-        <span class="dot"></span>
-        <span id="sidebarStatus">Engine Ready</span>
+
+      <div class="side-section">
+        <div class="side-label"><span>TIMELINE</span><span class="mono-dim">UTC</span></div>
+        <div id="timelinePills" class="pill-row">
+          <button class="tpill" data-days="1" type="button">Today</button>
+          <button class="tpill active" data-days="7" type="button">7 days</button>
+          <button class="tpill" data-days="30" type="button">30d</button>
+          <button class="tpill" data-days="0" type="button">All</button>
+        </div>
+        <div class="mini-cal">
+          <div class="cal-head">
+            <button id="calPrevBtn" class="icon-btn" type="button">&lsaquo;</button>
+            <span id="calMonthLabel">Month</span>
+            <button id="calNextBtn" class="icon-btn" type="button">&rsaquo;</button>
+          </div>
+          <div class="cal-dow">
+            <span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span>
+          </div>
+          <div id="calGrid" class="cal-grid"></div>
+        </div>
+      </div>
+
+      <div class="side-section">
+        <div class="side-label"><span>INDICATOR GROUPS</span></div>
+        <button class="grp-btn active" data-group="ip" type="button">
+          <span>IP addresses</span><strong id="grpIpCount">0</strong>
+        </button>
+        <button class="grp-btn" data-group="domain" type="button">
+          <span>Domains</span><strong id="grpDomainCount">0</strong>
+        </button>
+        <button class="grp-btn" data-group="hash" type="button">
+          <span>File hashes</span><strong id="grpHashCount">0</strong>
+        </button>
+      </div>
+
+      <div class="sidebar-foot">
+        <button id="sidebarEnginePill" class="engine-pill" type="button">
+          <span class="dot"></span>
+          <span id="sidebarEngineText">Engine Ready</span>
+        </button>
+        <div id="apiHealthText" class="api-health">Checking API keys…</div>
       </div>
     </aside>
 
+    <!-- Main Content -->
     <main class="main">
-      <header class="topbar">
-        <div>
-          <div class="eyebrow">CRIMINAL IP / ABUSE.CH / 5-ENGINE CONSENSUS</div>
-          <h1>Threat Intelligence Observatory</h1>
-        </div>
-        <div class="feed-toggle">
-          <button class="toggle-btn active" data-feed="ip">C2 IPs</button>
-          <button class="toggle-btn" data-feed="domain">Phishing Domains</button>
-          <button class="toggle-btn" data-feed="hash">Malware Hashes</button>
-        </div>
-      </header>
+      <!-- OVERVIEW -->
+      <section id="viewOverview" class="view">
+        <header class="topbar">
+          <div>
+            <h1>Threat intelligence</h1>
+            <div id="ovSubtitle" class="muted small">Automated feeds, 24h /24 cache &amp; 5-engine correlation</div>
+          </div>
+          <div class="top-actions">
+            <span id="ovTimestamp" class="muted small mono-dim"></span>
+            <button id="ovPullLatestBtn" class="btn-ghost" type="button">Pull Latest</button>
+            <button id="ovBackfillBtn" class="btn-primary" type="button">Backfill 7 Days</button>
+            <button id="ovKpiBtn" class="btn-ghost" type="button">Heatmap</button>
+          </div>
+        </header>
 
-      <section id="viewDashboard">
-        <div class="card map-card">
+        <!-- 4 KPI Cards -->
+        <div class="kpi-strip">
+          <div class="stat-card">
+            <div class="stat-label">All indicators</div>
+            <div id="statAll" class="stat-val">0</div>
+            <div id="statAllSub" class="stat-sub">Across 0 feeds</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">IP addresses</div>
+            <div id="statIp" class="stat-val">0</div>
+            <div id="statIpSub" class="stat-sub">0% of total</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Domains</div>
+            <div id="statDomain" class="stat-val">0</div>
+            <div id="statDomainSub" class="stat-sub">0% of total</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">File hashes</div>
+            <div id="statHash" class="stat-val">0</div>
+            <div id="statHashSub" class="stat-sub">0% of total</div>
+          </div>
+        </div>
+
+        <!-- 3-Column Visual Analytics -->
+        <div class="analytics-row">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Repeat IPs</div>
+                <div id="repeatHeaderCount" class="muted small">Seen on an earlier feed day</div>
+              </div>
+              <span class="chip-muted">Daily</span>
+            </div>
+            <div id="repeatChart" class="repeat-chart"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">C2 / Threat locations</div>
+                <div class="muted small">Click any marker to inspect</div>
+              </div>
+              <button id="fitPinsBtn" class="btn-mini" type="button">Fit Pins</button>
+            </div>
+            <div id="overviewMap"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="tab-switch">
+                <button id="tabCountries" class="tab-btn active" type="button">Countries</button>
+                <button id="tabC2Tags" class="tab-btn" type="button">C2 tags</button>
+              </div>
+              <span class="muted small">Listings</span>
+            </div>
+            <div id="barListBox" class="bar-list"></div>
+          </div>
+        </div>
+
+        <!-- Live Scanner Bar -->
+        <div id="slimEngineCard" class="card slim-engine clickable">
+          <div class="slim-left">
+            <span class="dot"></span>
+            <strong id="slimEngineStatus">Engine Ready</strong>
+            <span id="slimEngineDetail" class="muted small">Waiting for queued threat feeds...</span>
+          </div>
+          <div class="slim-right">
+            <div class="progress-wrap"><div id="slimProgressBar" class="progress-bar"></div></div>
+            <span id="slimProgressCounts" class="mono-dim small">0 / 0</span>
+          </div>
+        </div>
+
+        <!-- Bottom Feed Records -->
+        <div class="card">
           <div class="card-head">
             <div>
-              <h2>Live Regional Threat Origin Map</h2>
-              <div id="mapSubtitle" class="muted">Pull a GitHub feed below to start scanning.</div>
+              <div class="card-title">Feed records</div>
+              <div id="ovTableMeta" class="muted small">Click any row to open full investigation report &amp; timeline</div>
             </div>
-            <select id="snapshotSelect" class="select"></select>
-          </div>
-          <div class="map-grid">
-            <div id="threatMap"></div>
-            <div class="regions-panel">
-              <div class="panel-label">TOP REGIONS</div>
-              <div id="topRegionsList" class="regions-list"></div>
+            <div class="top-actions">
+              <button id="ovExportBtn" class="btn-ghost" type="button">Export CSV</button>
             </div>
           </div>
-        </div>
-
-        <div class="bottom-grid">
-          <div class="card">
-            <div class="panel-label">GITHUB FEED MENU</div>
-            <div id="currentCsvLabel" class="big-stat">None pulled</div>
-            <div id="feedMetaText" class="muted">Click below to pull latest feed from GitHub.</div>
-            <button id="pullFeedBtn" class="btn-primary full">Re-sync Latest Feed</button>
-            <div id="pullMsg" class="status-note"></div>
-          </div>
-
-          <div id="liveEngineCard" class="card telemetry-card clickable">
-            <div class="panel-label">LIVE THREAT ENGINE (CLICK FOR TELEMETRY)</div>
-            <div id="engineStateLabel" class="big-stat">Idle / Completed</div>
-            <div id="engineDetailText" class="muted">Waiting for queued CSV feeds...</div>
-            <div class="progress-wrap">
-              <div id="progressBar" class="progress-bar"></div>
-            </div>
-            <div class="row-between muted small">
-              <span id="progressCounts">0 / 0 IOCs</span>
-              <span id="progressPct">0%</span>
-            </div>
-          </div>
-
-          <div id="kpiCard" class="card clickable">
-            <div class="panel-label">KPI DASHBOARD (CLICK TO OPEN)</div>
-            <div class="kpi-mini-grid">
-              <div class="kpi-box high">
-                <span>HIGH</span>
-                <strong id="kpiHigh">0</strong>
-              </div>
-              <div class="kpi-box medium">
-                <span>MEDIUM</span>
-                <strong id="kpiMed">0</strong>
-              </div>
-              <div class="kpi-box low">
-                <span>LOW</span>
-                <strong id="kpiLow">0</strong>
-              </div>
-            </div>
-            <div class="muted small">Monthly Risk Heatmap &amp; Breakdown &rarr;</div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Indicator</th>
+                  <th>Source</th>
+                  <th>Family / C2 tag</th>
+                  <th>Priority</th>
+                  <th>Coverage</th>
+                  <th>Date · UTC</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="ovTableBody"></tbody>
+            </table>
           </div>
         </div>
       </section>
 
-      <section id="viewManual" class="hidden">
+      <!-- IOC CHECKER -->
+      <section id="viewChecker" class="view hidden">
+        <header class="topbar">
+          <div>
+            <h1>IOC Checker</h1>
+            <div class="muted small">Passive multi-source lookup — private IPs blocked locally, full URLs stripped to hostname</div>
+          </div>
+        </header>
+
         <div class="card">
-          <h2>Manual Indicator Scan (5-Engine Consensus + 24h Cache)</h2>
-          <p class="muted">Enter a public IP, domain, URL hostname, or SHA-256 hash. URLs are stripped to hostname only; private IPs are blocked.</p>
-          <form id="manualForm" class="manual-form">
-            <input id="manualInput" type="text" placeholder="e.g. 8.8.8.8, youtube.com, or SHA-256 hash" required />
-            <button type="submit" class="btn-primary">Check</button>
+          <form id="manualForm" class="checker-form">
+            <input id="manualInput" type="text" placeholder="Paste IP (e.g. 13.60.62.69), domain, URL, or SHA-256 hash" required />
+            <button id="manualSubmitBtn" class="btn-primary" type="submit">Run analysis</button>
           </form>
-          <div id="manualError" class="error-box hidden"></div>
-          <div id="manualResult" class="hidden"></div>
+          <div class="checker-tools">
+            <label class="file-btn">
+              <input id="fileHashInput" type="file" hidden />
+              Choose File (local SHA-256)
+            </label>
+            <label class="check-opt">
+              <input id="forceRefreshCheck" type="checkbox" />
+              Bypass 24h cache (force live re-scan)
+            </label>
+            <span id="fileHashStatus" class="muted small"></span>
+          </div>
+        </div>
+
+        <!-- Scanning animation -->
+        <div id="scanPulseBox" class="card pulse-box hidden">
+          <div class="radar"></div>
+          <div id="scanPulseIoc" class="pulse-ioc"></div>
+          <div id="scanPulseTimer" class="muted small">Scanning for threats... 0s</div>
+          <div class="muted small">VirusTotal • AbuseIPDB • AlienVault OTX • ThreatFox • Safe Browsing • Shodan</div>
+        </div>
+
+        <div id="manualError" class="error-box hidden"></div>
+        <div id="manualReportWrap" class="hidden"></div>
+      </section>
+
+      <!-- INDICATOR SEARCH -->
+      <section id="viewSearch" class="view hidden">
+        <header class="topbar">
+          <div>
+            <h1>Indicator Search</h1>
+            <div id="searchResultMeta" class="muted small">Search across all pulled feeds and manual investigations</div>
+          </div>
+          <button id="searchExportBtn" class="btn-ghost" type="button">Export CSV</button>
+        </header>
+
+        <div class="card">
+          <div class="search-controls">
+            <input id="searchInput" type="text" placeholder="Search IP, domain, hash, C2 tag (e.g. meshagent), or country (US)..." />
+            <select id="searchPriority" class="select">
+              <option value="">All priorities</option>
+              <option value="Critical">Critical</option>
+              <option value="High">High</option>
+              <option value="Medium">Medium</option>
+              <option value="Low">Low</option>
+              <option value="Unknown">Unknown</option>
+            </select>
+            <div id="searchTypePills" class="pill-row">
+              <button class="spill active" data-type="all" type="button">All</button>
+              <button class="spill" data-type="ip" type="button">IPs</button>
+              <button class="spill" data-type="domain" type="button">Domains</button>
+              <button class="spill" data-type="hash" type="button">Hashes</button>
+              <button class="spill" data-type="manual" type="button">Manual</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Indicator</th>
+                  <th>Source</th>
+                  <th>Family / C2 tag</th>
+                  <th>Priority</th>
+                  <th>Score</th>
+                  <th>Coverage</th>
+                  <th>Date · UTC</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="searchTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- FEED MANAGER -->
+      <section id="viewFeeds" class="view hidden">
+        <header class="topbar">
+          <div>
+            <h1>Feed Manager</h1>
+            <div class="muted small">Pull daily GitHub threat feeds or backfill 7 days of historical snapshots</div>
+          </div>
+          <span id="feedsHashQuota" class="chip-muted">Daily hash quota: 0 / 100 UTC</span>
+        </header>
+        <div id="feedsPullStatus" class="status-note"></div>
+        <div id="feedsListContainer" class="feed-cards-grid"></div>
+        <div class="card" style="margin-top:14px">
+          <div class="card-title" style="margin-bottom:10px">Pulled Feed History</div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Source</th>
+                  <th>File</th>
+                  <th>Date</th>
+                  <th>Progress</th>
+                  <th>Crit / High / Med / Low</th>
+                </tr>
+              </thead>
+              <tbody id="feedHistoryBody"></tbody>
+            </table>
+          </div>
         </div>
       </section>
     </main>
   </div>
 
-  <!-- Telemetry Modal -->
+  <!-- Investigation Report Modal -->
+  <div id="detailModal" class="modal hidden">
+    <div class="modal-box wide">
+      <div class="modal-head">
+        <div class="panel-label">INDICATOR INVESTIGATION REPORT</div>
+        <button class="close-btn" data-close="detailModal" type="button">&times;</button>
+      </div>
+      <div id="detailModalBody"></div>
+    </div>
+  </div>
+
+  <!-- Live Telemetry Modal -->
   <div id="telemetryModal" class="modal hidden">
-    <div class="modal-box">
+    <div class="modal-box wide">
       <div class="modal-head">
         <div>
           <div class="panel-label">LIVE THREAT ENGINE TELEMETRY</div>
-          <h2 id="modalEngineTitle">Continuous Scanner</h2>
+          <h2 id="modalEngineTitle">Engine Ready</h2>
         </div>
-        <button class="close-btn" data-close="telemetryModal">&times;</button>
+        <button class="close-btn" data-close="telemetryModal" type="button">&times;</button>
       </div>
       <div class="stat-row">
         <div class="mini-card"><span>CURRENT IOC</span><strong id="telCurrent">Idle</strong></div>
         <div class="mini-card"><span>PROGRESS</span><strong id="telProgress">0 / 0 (0%)</strong></div>
-        <div class="mini-card"><span>CACHE / API</span><strong id="telCache">0 hits &middot; 0 API</strong></div>
-        <div class="mini-card"><span>LIVE VERDICTS</span><strong id="telVerdicts">H:0 M:0 L:0</strong></div>
+        <div class="mini-card"><span>CACHE / API</span><strong id="telCache">0 hits · 0 API</strong></div>
+        <div class="mini-card"><span>VERDICTS</span><strong id="telVerdicts">H:0 M:0 L:0</strong></div>
       </div>
-      <div class="muted small" id="telHashQuota">Daily hash quota (UTC): 0 / 100</div>
-      <div class="telemetry-cols">
+      <div id="telHashQuota" class="muted small">Daily hash quota (UTC): 0 / 100</div>
+      <div class="two-col">
         <div class="subpanel">
           <div class="panel-label">ENGINE EVENT STREAM</div>
           <div id="eventStream" class="stream-box"></div>
         </div>
         <div class="subpanel">
-          <div class="panel-label">LATEST SCANNED INDICATORS</div>
+          <div class="panel-label">LATEST SCANNED (CLICK TO INSPECT)</div>
           <div id="latestScanned" class="stream-box"></div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- KPI Modal -->
+  <!-- KPI & Monthly Heatmap Modal -->
   <div id="kpiModal" class="modal hidden">
-    <div class="modal-box">
+    <div class="modal-box wide">
       <div class="modal-head">
         <div>
-          <div class="panel-label">KPI POSTURE &amp; HISTORICAL ANALYTICS</div>
+          <div class="panel-label">MONTHLY RISK POSTURE</div>
           <h2 id="kpiModalTitle">KPI Intelligence Dashboard</h2>
         </div>
-        <div class="modal-controls">
+        <div class="top-actions">
           <input id="kpiMonthInput" type="month" class="select" />
-          <button class="close-btn" data-close="kpiModal">&times;</button>
+          <button class="close-btn" data-close="kpiModal" type="button">&times;</button>
         </div>
       </div>
-      <div class="kpi-cards-row">
-        <button class="kpi-filter high" data-risk="High">
-          <span>ACTIVE HIGH THREATS (3–5 FLAGS)</span>
-          <strong id="mHigh">0</strong>
+      <div class="three-col">
+        <button class="kpi-filter high" data-risk="High" type="button">
+          <span>HIGH / CRITICAL</span><strong id="mHigh">0</strong>
         </button>
-        <button class="kpi-filter medium" data-risk="Medium">
-          <span>ACTIVE MEDIUM THREATS (2 FLAGS)</span>
-          <strong id="mMed">0</strong>
+        <button class="kpi-filter medium" data-risk="Medium" type="button">
+          <span>MEDIUM</span><strong id="mMed">0</strong>
         </button>
-        <button class="kpi-filter low" data-risk="Low">
-          <span>ACTIVE LOW THREATS (0–1 FLAGS)</span>
-          <strong id="mLow">0</strong>
+        <button class="kpi-filter low" data-risk="Low" type="button">
+          <span>LOW</span><strong id="mLow">0</strong>
         </button>
       </div>
-      <div class="kpi-analytics-grid">
+      <div class="two-col">
         <div class="subpanel">
           <div class="panel-label">MONTHLY RISK HEATMAP</div>
           <div id="heatmapGrid" class="heatmap-grid"></div>
         </div>
         <div class="subpanel">
           <div class="panel-label">MONTHLY THREAT STATUS</div>
-          <div id="monthlyBars" class="bars-wrap"></div>
-          <div id="monthlyTotals" class="muted small"></div>
+          <div id="monthlyBars"></div>
+          <div id="monthlyTotals" class="muted small" style="margin-top:8px"></div>
         </div>
       </div>
       <div class="subpanel">
-        <div class="row-between">
-          <div id="iocTableTitle" class="panel-label">INDICATORS</div>
-          <button id="clearRiskFilter" class="link-btn">Clear Filter</button>
+        <div class="card-head">
+          <div id="kpiTableTitle" class="panel-label">INDICATORS</div>
+          <button id="clearRiskFilter" class="link-btn" type="button">Clear filter</button>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr>
-                <th>IOC</th>
-                <th>Region</th>
-                <th>Risk</th>
-                <th>Flags</th>
-                <th>Source / Cache</th>
-              </tr>
+              <tr><th>Indicator</th><th>C2 tag</th><th>Region</th><th>Priority</th><th>Coverage</th><th>Source / Cache</th></tr>
             </thead>
             <tbody id="kpiTableBody"></tbody>
           </table>
