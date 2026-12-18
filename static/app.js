@@ -18,11 +18,17 @@ const el = (tag, attrs = {}, ...children) => {
 };
 
 // Leaflet Map Setup
-const map = L.map("threatMap").setView([20, 10], 2);
+const map = L.map("threatMap", {
+  minZoom: 2,
+  maxBounds: [[-85, -180], [85, 180]],
+  maxBoundsViscosity: 1.0,
+}).setView([20, 10], 2);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 18,
+  noWrap: true,
   attribution: "&copy; OpenStreetMap contributors",
 }).addTo(map);
+setTimeout(() => map.invalidateSize(), 150);
 const markersLayer = L.layerGroup().addTo(map);
 
 const riskColor = (risk) => (risk === "High" ? "#ef4444" : risk === "Medium" ? "#f59e0b" : "#22c55e");

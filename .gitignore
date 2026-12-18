@@ -7,3 +7,5 @@ __pycache__/
 *.pyc
 history.db
 *.db
+*.db-shm
+*.db-wal
