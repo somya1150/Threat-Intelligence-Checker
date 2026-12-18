@@ -1,137 +1,210 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Threat Intelligence Checker</title>
-  <link rel="stylesheet" href="/static/style.css">
-  <script src="https://www.gstatic.com/charts/loader.js"></script>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Threat Intelligence Observatory</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <main class="container">
-    <header class="top-bar">
-      <div>
-        <h1>Threat Intelligence Checker</h1>
-        <p class="subtitle">Check public IPs, domains, URL hostnames, or SHA-256 hashes with open ports, dated history, and map view.</p>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-sub">CONTINUOUS CTI</div>
+        <div class="brand-title">Threat Checker</div>
       </div>
-      <div class="date-pill">
-        <span class="pill-label">Today</span>
-        <strong id="today-date">--</strong>
+      <nav class="nav">
+        <button id="navDashboard" class="nav-btn active">Dashboard</button>
+        <button id="navManual" class="nav-btn">Manual Scan</button>
+      </nav>
+      <div class="engine-pill">
+        <span class="dot"></span>
+        <span id="sidebarStatus">Engine Ready</span>
       </div>
-    </header>
+    </aside>
 
-    <section class="card">
-      <form id="check-form" class="check-form">
-        <input
-          type="text"
-          id="indicator-input"
-          placeholder="e.g. 8.8.8.8, https://example.com/page, or SHA-256 hash"
-          autocomplete="off"
-          required
-        >
-        <button type="submit" id="check-btn">Check</button>
-      </form>
-      <p id="status-message" class="status-message hidden"></p>
-    </section>
-
-    <section id="report-section" class="card hidden">
-      <div class="section-head">
+    <main class="main">
+      <header class="topbar">
         <div>
-          <h2 id="report-title">Result</h2>
-          <p id="report-meta" class="muted"></p>
+          <div class="eyebrow">CRIMINAL IP / ABUSE.CH / 5-ENGINE CONSENSUS</div>
+          <h1>Threat Intelligence Observatory</h1>
         </div>
-        <span id="report-badge" class="badge">--</span>
-      </div>
-      <p id="report-note" class="note-box hidden"></p>
-      <div class="summary-strip">
-        <div><span class="label">Score</span><strong id="report-score">0</strong></div>
-        <div><span class="label">Country</span><strong id="report-country">--</strong></div>
-        <div><span class="label">Location</span><strong id="report-geo">Unknown</strong></div>
-        <div><span class="label">Open Ports</span><strong id="report-ports">None</strong></div>
-        <div><span class="label">Known CVEs</span><strong id="report-vulns">None</strong></div>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Source</th>
-              <th>Status</th>
-              <th>Score</th>
-              <th>Details</th>
-            </tr>
-          </thead>
-          <tbody id="report-table-body"></tbody>
-        </table>
-      </div>
-    </section>
+        <div class="feed-toggle">
+          <button class="toggle-btn active" data-feed="ip">C2 IPs</button>
+          <button class="toggle-btn" data-feed="domain">Phishing Domains</button>
+          <button class="toggle-btn" data-feed="hash">Malware Hashes</button>
+        </div>
+      </header>
 
-    <section class="card">
-      <div class="section-head">
+      <section id="viewDashboard">
+        <div class="card map-card">
+          <div class="card-head">
+            <div>
+              <h2>Live Regional Threat Origin Map</h2>
+              <div id="mapSubtitle" class="muted">Pull a GitHub feed below to start scanning.</div>
+            </div>
+            <select id="snapshotSelect" class="select"></select>
+          </div>
+          <div class="map-grid">
+            <div id="threatMap"></div>
+            <div class="regions-panel">
+              <div class="panel-label">TOP REGIONS</div>
+              <div id="topRegionsList" class="regions-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bottom-grid">
+          <div class="card">
+            <div class="panel-label">GITHUB FEED MENU</div>
+            <div id="currentCsvLabel" class="big-stat">None pulled</div>
+            <div id="feedMetaText" class="muted">Click below to pull latest feed from GitHub.</div>
+            <button id="pullFeedBtn" class="btn-primary full">Re-sync Latest Feed</button>
+            <div id="pullMsg" class="status-note"></div>
+          </div>
+
+          <div id="liveEngineCard" class="card telemetry-card clickable">
+            <div class="panel-label">LIVE THREAT ENGINE (CLICK FOR TELEMETRY)</div>
+            <div id="engineStateLabel" class="big-stat">Idle / Completed</div>
+            <div id="engineDetailText" class="muted">Waiting for queued CSV feeds...</div>
+            <div class="progress-wrap">
+              <div id="progressBar" class="progress-bar"></div>
+            </div>
+            <div class="row-between muted small">
+              <span id="progressCounts">0 / 0 IOCs</span>
+              <span id="progressPct">0%</span>
+            </div>
+          </div>
+
+          <div id="kpiCard" class="card clickable">
+            <div class="panel-label">KPI DASHBOARD (CLICK TO OPEN)</div>
+            <div class="kpi-mini-grid">
+              <div class="kpi-box high">
+                <span>HIGH</span>
+                <strong id="kpiHigh">0</strong>
+              </div>
+              <div class="kpi-box medium">
+                <span>MEDIUM</span>
+                <strong id="kpiMed">0</strong>
+              </div>
+              <div class="kpi-box low">
+                <span>LOW</span>
+                <strong id="kpiLow">0</strong>
+              </div>
+            </div>
+            <div class="muted small">Monthly Risk Heatmap &amp; Breakdown &rarr;</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="viewManual" class="hidden">
+        <div class="card">
+          <h2>Manual Indicator Scan (5-Engine Consensus + 24h Cache)</h2>
+          <p class="muted">Enter a public IP, domain, URL hostname, or SHA-256 hash. URLs are stripped to hostname only; private IPs are blocked.</p>
+          <form id="manualForm" class="manual-form">
+            <input id="manualInput" type="text" placeholder="e.g. 8.8.8.8, youtube.com, or SHA-256 hash" required />
+            <button type="submit" class="btn-primary">Check</button>
+          </form>
+          <div id="manualError" class="error-box hidden"></div>
+          <div id="manualResult" class="hidden"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Telemetry Modal -->
+  <div id="telemetryModal" class="modal hidden">
+    <div class="modal-box">
+      <div class="modal-head">
         <div>
-          <h2>Indicator Map</h2>
-          <p id="map-caption" class="muted">Loading locations from checked IPs and domains...</p>
+          <div class="panel-label">LIVE THREAT ENGINE TELEMETRY</div>
+          <h2 id="modalEngineTitle">Continuous Scanner</h2>
+        </div>
+        <button class="close-btn" data-close="telemetryModal">&times;</button>
+      </div>
+      <div class="stat-row">
+        <div class="mini-card"><span>CURRENT IOC</span><strong id="telCurrent">Idle</strong></div>
+        <div class="mini-card"><span>PROGRESS</span><strong id="telProgress">0 / 0 (0%)</strong></div>
+        <div class="mini-card"><span>CACHE / API</span><strong id="telCache">0 hits &middot; 0 API</strong></div>
+        <div class="mini-card"><span>LIVE VERDICTS</span><strong id="telVerdicts">H:0 M:0 L:0</strong></div>
+      </div>
+      <div class="muted small" id="telHashQuota">Daily hash quota (UTC): 0 / 100</div>
+      <div class="telemetry-cols">
+        <div class="subpanel">
+          <div class="panel-label">ENGINE EVENT STREAM</div>
+          <div id="eventStream" class="stream-box"></div>
+        </div>
+        <div class="subpanel">
+          <div class="panel-label">LATEST SCANNED INDICATORS</div>
+          <div id="latestScanned" class="stream-box"></div>
         </div>
       </div>
-      <div id="geo-map" class="map-box"></div>
-      <div id="country-chips" class="chip-row"></div>
-    </section>
+    </div>
+  </div>
 
-    <section class="card">
-      <div class="section-head wrap">
+  <!-- KPI Modal -->
+  <div id="kpiModal" class="modal hidden">
+    <div class="modal-box">
+      <div class="modal-head">
         <div>
-          <h2>Calendar &amp; Check History</h2>
-          <p class="muted">Continuous check saves every lookup with its date and refreshes saved items automatically.</p>
+          <div class="panel-label">KPI POSTURE &amp; HISTORICAL ANALYTICS</div>
+          <h2 id="kpiModalTitle">KPI Intelligence Dashboard</h2>
         </div>
-        <button type="button" id="recheck-btn" class="btn-secondary">Re-check Saved Items</button>
-      </div>
-
-      <div class="status-grid">
-        <div class="stat-tile">
-          <span class="label">Last Checked</span>
-          <strong id="last-checked">Never</strong>
-        </div>
-        <div class="stat-tile">
-          <span class="label">Next Auto-Check</span>
-          <strong id="next-recheck">--</strong>
-        </div>
-        <div class="stat-tile">
-          <span class="label">Continuous Status</span>
-          <strong id="recheck-status">Idle</strong>
+        <div class="modal-controls">
+          <input id="kpiMonthInput" type="month" class="select" />
+          <button class="close-btn" data-close="kpiModal">&times;</button>
         </div>
       </div>
-
-      <div class="calendar-bar">
-        <label for="date-filter" class="label">Filter by date:</label>
-        <input type="date" id="date-filter">
-        <button type="button" id="show-all-btn" class="btn-ghost">All Dates</button>
-        <span id="history-count" class="muted">0 record(s)</span>
+      <div class="kpi-cards-row">
+        <button class="kpi-filter high" data-risk="High">
+          <span>ACTIVE HIGH THREATS (3–5 FLAGS)</span>
+          <strong id="mHigh">0</strong>
+        </button>
+        <button class="kpi-filter medium" data-risk="Medium">
+          <span>ACTIVE MEDIUM THREATS (2 FLAGS)</span>
+          <strong id="mMed">0</strong>
+        </button>
+        <button class="kpi-filter low" data-risk="Low">
+          <span>ACTIVE LOW THREATS (0–1 FLAGS)</span>
+          <strong id="mLow">0</strong>
+        </button>
       </div>
-
-      <div id="available-dates" class="chip-row"></div>
-
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Date / Time</th>
-              <th>Indicator</th>
-              <th>Type</th>
-              <th>Status</th>
-              <th>Score</th>
-              <th>Open Ports</th>
-              <th>Country</th>
-            </tr>
-          </thead>
-          <tbody id="history-body">
-            <tr>
-              <td colspan="7" class="empty-cell">No checks saved yet.</td>
-            </tr>
-          </tbody>
-        </table>
+      <div class="kpi-analytics-grid">
+        <div class="subpanel">
+          <div class="panel-label">MONTHLY RISK HEATMAP</div>
+          <div id="heatmapGrid" class="heatmap-grid"></div>
+        </div>
+        <div class="subpanel">
+          <div class="panel-label">MONTHLY THREAT STATUS</div>
+          <div id="monthlyBars" class="bars-wrap"></div>
+          <div id="monthlyTotals" class="muted small"></div>
+        </div>
       </div>
-    </section>
-  </main>
+      <div class="subpanel">
+        <div class="row-between">
+          <div id="iocTableTitle" class="panel-label">INDICATORS</div>
+          <button id="clearRiskFilter" class="link-btn">Clear Filter</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>IOC</th>
+                <th>Region</th>
+                <th>Risk</th>
+                <th>Flags</th>
+                <th>Source / Cache</th>
+              </tr>
+            </thead>
+            <tbody id="kpiTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
 
+  <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

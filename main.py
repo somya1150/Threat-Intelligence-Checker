@@ -1,305 +1,121 @@
 import asyncio
 import json
 import os
-import re
-import sqlite3
-from contextlib import asynccontextmanager, closing
-from datetime import datetime, timedelta
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from providers import run_threat_check
+import db
+import feeds
+from providers import run_consensus_scan
 
 load_dotenv()
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).parent
 STATIC_DIR = BASE_DIR / "static"
-DB_PATH = BASE_DIR / "history.db"
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DAILY_HASH_CAP = int(os.getenv("DAILY_HASH_CAP", "100"))
+MAX_FEED_ITEMS = int(os.getenv("MAX_FEED_ITEMS", "100"))
+MAX_HASH_INGEST = int(os.getenv("MAX_HASH_INGEST", "200"))
 
-
-def _parse_recheck_hours() -> int:
-    raw = os.getenv("RECHECK_INTERVAL_HOURS", "24").strip()
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return 24
-
-
-RECHECK_HOURS = _parse_recheck_hours()
-RECHECK_BATCH_LIMIT = 10
-RECHECK_DELAY_SECONDS = 16
-
-bg_tasks: set[asyncio.Task] = set()
-scheduler_state: dict = {
-    "running": False,
-    "last_cycle": None,
-    "next_run": None,
-    "last_summary": "Waiting for scheduled run",
-    "interval_hours": RECHECK_HOURS,
+_scanner_state: dict[str, Any] = {
+    "status": "Idle / Completed",
+    "current_ioc": "Idle",
+    "detail": "Waiting for queued CSV feeds...",
 }
+_latest_remote_cache: dict[str, dict[str, str] | None] = {"ip": None, "domain": None, "hash": None}
 
 
-def init_db() -> None:
-    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS checks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                indicator TEXT NOT NULL,
-                ioc_type TEXT NOT NULL,
-                overall_status TEXT NOT NULL,
-                score INTEGER NOT NULL,
-                note TEXT,
-                findings_json TEXT NOT NULL,
-                geo_ip TEXT,
-                country_code TEXT,
-                city TEXT,
-                region TEXT,
-                org TEXT,
-                open_ports_json TEXT NOT NULL DEFAULT '[]',
-                vulns_json TEXT NOT NULL DEFAULT '[]',
-                ports_status TEXT NOT NULL DEFAULT 'N/A',
-                checked_at TEXT NOT NULL,
-                checked_date TEXT NOT NULL
-            )
-            """
-        )
-        existing_cols = {
-            row[1] for row in conn.execute("PRAGMA table_info(checks)").fetchall()
-        }
-        if "open_ports_json" not in existing_cols:
-            conn.execute(
-                "ALTER TABLE checks ADD COLUMN open_ports_json TEXT NOT NULL DEFAULT '[]'"
-            )
-        if "vulns_json" not in existing_cols:
-            conn.execute(
-                "ALTER TABLE checks ADD COLUMN vulns_json TEXT NOT NULL DEFAULT '[]'"
-            )
-        if "ports_status" not in existing_cols:
-            conn.execute(
-                "ALTER TABLE checks ADD COLUMN ports_status TEXT NOT NULL DEFAULT 'N/A'"
-            )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_checks_date ON checks(checked_date)"
-        )
-
-
-def save_check(report: dict) -> int:
-    geo = report.get("geo") or {}
-    ports_info = report.get("ports_info") or {}
-    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
-        cursor = conn.execute(
-            """
-            INSERT INTO checks (
-                indicator, ioc_type, overall_status, score, note,
-                findings_json, geo_ip, country_code, city, region, org,
-                open_ports_json, vulns_json, ports_status,
-                checked_at, checked_date
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                report["value"],
-                report["type"],
-                report["overall_status"],
-                int(report["score"]),
-                report.get("note"),
-                json.dumps(report["findings"]),
-                geo.get("ip"),
-                geo.get("country_code"),
-                geo.get("city"),
-                geo.get("region"),
-                geo.get("org"),
-                json.dumps(ports_info.get("ports") or []),
-                json.dumps(ports_info.get("vulns") or []),
-                ports_info.get("status") or "N/A",
-                report["checked_at"],
-                report["checked_date"],
-            ),
-        )
-        return int(cursor.lastrowid)
-
-
-def get_recent_indicators(limit: int = RECHECK_BATCH_LIMIT) -> list[str]:
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        rows = conn.execute(
-            """
-            SELECT indicator
-            FROM checks
-            GROUP BY indicator
-            ORDER BY MAX(id) DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-    return [row[0] for row in rows]
-
-
-def fetch_history(selected_date: str | None = None) -> dict:
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        conn.row_factory = sqlite3.Row
-
-        if selected_date:
-            rows = conn.execute(
-                """
-                SELECT * FROM checks
-                WHERE checked_date = ?
-                ORDER BY id DESC
-                LIMIT 200
-                """,
-                (selected_date,),
-            ).fetchall()
-            country_rows = conn.execute(
-                """
-                SELECT country_code, COUNT(DISTINCT indicator) AS cnt
-                FROM checks
-                WHERE checked_date = ?
-                  AND country_code IS NOT NULL
-                  AND country_code != ''
-                GROUP BY country_code
-                ORDER BY cnt DESC
-                """,
-                (selected_date,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT * FROM checks
-                ORDER BY id DESC
-                LIMIT 200
-                """
-            ).fetchall()
-            country_rows = conn.execute(
-                """
-                SELECT country_code, COUNT(DISTINCT indicator) AS cnt
-                FROM checks
-                WHERE country_code IS NOT NULL
-                  AND country_code != ''
-                GROUP BY country_code
-                ORDER BY cnt DESC
-                """
-            ).fetchall()
-
-        last_row = conn.execute(
-            "SELECT MAX(checked_at) AS last_checked FROM checks"
-        ).fetchone()
-        date_rows = conn.execute(
-            """
-            SELECT DISTINCT checked_date
-            FROM checks
-            ORDER BY checked_date DESC
-            LIMIT 60
-            """
-        ).fetchall()
-
-    items = []
-    for row in rows:
-        items.append(
-            {
-                "id": row["id"],
-                "value": row["indicator"],
-                "type": row["ioc_type"],
-                "overall_status": row["overall_status"],
-                "score": row["score"],
-                "note": row["note"],
-                "findings": json.loads(row["findings_json"]),
-                "geo": {
-                    "ip": row["geo_ip"],
-                    "country_code": row["country_code"],
-                    "city": row["city"],
-                    "region": row["region"],
-                    "org": row["org"],
-                },
-                "ports_info": {
-                    "ip": row["geo_ip"],
-                    "ports": json.loads(row["open_ports_json"] or "[]"),
-                    "vulns": json.loads(row["vulns_json"] or "[]"),
-                    "status": row["ports_status"] or "N/A",
-                },
-                "checked_at": row["checked_at"],
-                "checked_date": row["checked_date"],
-            }
-        )
-
-    now_local = datetime.now().astimezone()
-    return {
-        "today_date": now_local.strftime("%Y-%m-%d"),
-        "selected_date": selected_date,
-        "last_checked": last_row["last_checked"] if last_row else None,
-        "available_dates": [r["checked_date"] for r in date_rows],
-        "country_counts": [
-            {"country_code": r["country_code"], "count": int(r["cnt"])}
-            for r in country_rows
-        ],
-        "items": items,
-        "scheduler": dict(scheduler_state),
-    }
-
-
-async def recheck_saved_indicators() -> None:
-    if scheduler_state["running"]:
-        return
-
-    targets = get_recent_indicators(RECHECK_BATCH_LIMIT)
-    if not targets:
-        scheduler_state["last_summary"] = "No saved indicators to re-check."
-        return
-
-    scheduler_state["running"] = True
-    scheduler_state["last_summary"] = f"Re-checking 0/{len(targets)} item(s)..."
-    completed = 0
-
-    try:
-        for idx, indicator in enumerate(targets):
-            try:
-                report = await run_threat_check(indicator)
-                save_check(report)
-                completed += 1
-            except Exception:
-                pass
-            scheduler_state["last_summary"] = (
-                f"Re-checking {completed}/{len(targets)} item(s)..."
-            )
-            if idx < len(targets) - 1:
-                await asyncio.sleep(RECHECK_DELAY_SECONDS)
-
-        now_local = datetime.now().astimezone()
-        scheduler_state["last_cycle"] = now_local.isoformat(timespec="seconds")
-        scheduler_state["last_summary"] = (
-            f"Finished re-check: {completed}/{len(targets)} updated."
-        )
-    finally:
-        scheduler_state["running"] = False
-
-
-async def background_scheduler() -> None:
+async def _background_scanner() -> None:
+    db.log_event("BOOT", "Continuous background scanner started.")
+    quota_logged = False
     while True:
-        next_dt = datetime.now().astimezone() + timedelta(hours=RECHECK_HOURS)
-        scheduler_state["next_run"] = next_dt.isoformat(timespec="seconds")
-        await asyncio.sleep(RECHECK_HOURS * 3600)
-        await recheck_saved_indicators()
+        try:
+            hashes_today = db.count_hashes_scanned_today_utc()
+            skip_hashes = hashes_today >= DAILY_HASH_CAP
+            row = db.get_next_pending_ioc(skip_hashes=skip_hashes)
+            if not row:
+                if skip_hashes and db.get_next_pending_ioc(skip_hashes=False):
+                    _scanner_state.update({
+                        "status": f"Daily Hash Quota ({hashes_today}/{DAILY_HASH_CAP} UTC)",
+                        "current_ioc": "Paused (hashes)",
+                        "detail": "Resumes automatically at 00:00 UTC.",
+                    })
+                    if not quota_logged:
+                        db.log_event("QUOTA", f"Reached {DAILY_HASH_CAP} hashes/day UTC cap; pausing hash queue.")
+                        quota_logged = True
+                else:
+                    quota_logged = False
+                    _scanner_state.update({
+                        "status": "Idle / Completed",
+                        "current_ioc": "Idle",
+                        "detail": "Waiting for queued CSV feeds...",
+                    })
+                await asyncio.sleep(2.5)
+                continue
+
+            quota_logged = False
+            ioc = row["ioc"]
+            ioc_type = row["ioc_type"]
+            _scanner_state.update({
+                "status": "Scanning",
+                "current_ioc": ioc,
+                "detail": f"Checking {ioc_type.upper()} ({row['feed_path']})",
+            })
+
+            cached = db.get_cached_group(row["group_key"])
+            if cached:
+                result = {
+                    "risk": cached["risk"],
+                    "flag_count": cached["flag_count"],
+                    "valid_scan": True,
+                    "engines": json.loads(cached["engines_json"] or "[]"),
+                    "cache_hit": True,
+                    "cached_from": cached["ioc"],
+                    "country_code": cached["country_code"],
+                    "region": cached["region"],
+                    "city": cached["city"],
+                    "lat": cached["lat"],
+                    "lon": cached["lon"],
+                    "open_ports": json.loads(cached["open_ports_json"] or "[]"),
+                    "vulns": json.loads(cached["vulns_json"] or "[]"),
+                }
+                db.update_scanned_ioc(row["id"], row["feed_type"], row["feed_path"], result)
+                db.log_event("CACHE", f"{ioc} inherited {result['risk']} ({result['flag_count']}/5) via {cached['ioc']}")
+            else:
+                result = await run_consensus_scan(ioc, ioc_type)
+                db.update_scanned_ioc(row["id"], row["feed_type"], row["feed_path"], result)
+                db.log_event("SCAN", f"{ioc} -> {result['risk']} ({result['flag_count']}/5)")
+                await asyncio.sleep(0.25)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            db.log_event("ERROR", f"Scanner error: {type(exc).__name__}: {exc}")
+            await asyncio.sleep(5.0)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    init_db()
-    task = asyncio.create_task(background_scheduler())
-    yield
-    task.cancel()
+async def lifespan(_: FastAPI):
+    db.init_db()
+    task = asyncio.create_task(_background_scanner())
     try:
-        await task
-    except asyncio.CancelledError:
-        pass
+        yield
+    finally:
+        task.cancel()
 
 
 app = FastAPI(title="Threat Intelligence Checker", lifespan=lifespan)
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+class PullRequest(BaseModel):
+    feed_type: str = "ip"
 
 
 class CheckRequest(BaseModel):
@@ -307,48 +123,123 @@ class CheckRequest(BaseModel):
 
 
 @app.get("/")
-def home():
+async def index():
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/api/health")
+async def api_health():
+    return {"status": "ok", "scanner": _scanner_state["status"]}
+
+
+@app.get("/api/feeds/status")
+async def api_feeds_status():
+    out = {}
+    for ft in ("ip", "domain", "hash"):
+        active = db.get_active_feed(ft)
+        latest = _latest_remote_cache.get(ft)
+        has_newer = bool(latest and (not active or latest["path"] != active["feed_path"]))
+        out[ft] = {
+            "active": active,
+            "latest_remote": latest,
+            "has_newer": has_newer,
+        }
+    return out
+
+
+@app.post("/api/feeds/pull")
+async def api_feeds_pull(payload: PullRequest):
+    ft = payload.feed_type.lower().strip()
+    if ft not in ("ip", "domain", "hash"):
+        raise HTTPException(status_code=400, detail="feed_type must be ip, domain, or hash.")
+    limit = MAX_HASH_INGEST if ft == "hash" else MAX_FEED_ITEMS
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            discovered = await feeds.discover_feeds(client, ft)
+            if not discovered:
+                raise HTTPException(status_code=404, detail=f"No feed files found for {ft}.")
+            newest = discovered[0]
+            _latest_remote_cache[ft] = newest
+            raw_resp = await client.get(newest["raw_url"], headers=feeds._gh_headers())
+            raw_resp.raise_for_status()
+            items = feeds.parse_feed_text(raw_resp.text, ft, limit=limit)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Feed pull failed: {type(exc).__name__}: {exc}")
+
+    file_date = newest["file_date"] or db.utc_now().strftime("%Y-%m-%d")
+    summary = db.upsert_feed_and_iocs(ft, newest["path"], file_date, newest["raw_url"], items)
+    db.log_event("FEED", f"Pulled {newest['path']} ({summary['inserted']} new / {summary['parsed']} parsed)")
+    return summary
+
+
+@app.get("/api/feeds/history")
+async def api_feeds_history(feed_type: str | None = Query(default=None)):
+    return {"feeds": db.get_feeds(feed_type)}
+
+
+@app.get("/api/scanner/live")
+async def api_scanner_live():
+    snap = db.get_telemetry_snapshot()
+    return {
+        "state": _scanner_state,
+        "daily_hash_cap": DAILY_HASH_CAP,
+        **snap,
+    }
+
+
+@app.get("/api/dashboard/map")
+async def api_dashboard_map(feed_type: str = Query(default="ip"), feed_path: str | None = Query(default=None)):
+    return db.get_map_data(feed_type, feed_path)
+
+
+@app.get("/api/dashboard/kpi")
+async def api_dashboard_kpi(
+    feed_type: str = Query(default="ip"),
+    month: str | None = Query(default=None),
+    feed_path: str | None = Query(default=None),
+):
+    return db.get_kpi_data(feed_type, month, feed_path)
+
+
+@app.get("/api/iocs")
+async def api_iocs(
+    feed_type: str = Query(default="ip"),
+    feed_path: str | None = Query(default=None),
+    risk: str | None = Query(default=None),
+    date: str | None = Query(default=None),
+    limit: int = Query(default=200),
+):
+    return {"items": db.get_iocs(feed_type, feed_path, risk, date, limit)}
 
 
 @app.post("/api/check")
 async def api_check(payload: CheckRequest):
     try:
-        report = await run_threat_check(payload.value)
-    except ValueError as err:
-        raise HTTPException(status_code=400, detail=str(err))
+        ioc, ioc_type, note = feeds.normalize_ioc(payload.value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
-    report["id"] = save_check(report)
-    return report
-
-
-@app.get("/api/history")
-def api_history(date: str | None = Query(default=None)):
-    cleaned_date = (date or "").strip() or None
-    if cleaned_date and not DATE_RE.fullmatch(cleaned_date):
-        raise HTTPException(status_code=400, detail="Use date format YYYY-MM-DD.")
-    return fetch_history(cleaned_date)
-
-
-@app.post("/api/recheck")
-async def api_recheck():
-    if scheduler_state["running"]:
-        return {
-            "started": False,
-            "message": "A continuous re-check is already running.",
+    group_key = feeds.compute_group_key(ioc, ioc_type)
+    cached = db.get_cached_group(group_key)
+    if cached:
+        result = {
+            "risk": cached["risk"],
+            "flag_count": cached["flag_count"],
+            "valid_scan": True,
+            "engines": json.loads(cached["engines_json"] or "[]"),
+            "cache_hit": True,
+            "cached_from": cached["ioc"],
+            "country_code": cached["country_code"],
+            "region": cached["region"],
+            "city": cached["city"],
+            "lat": cached["lat"],
+            "lon": cached["lon"],
+            "open_ports": json.loads(cached["open_ports_json"] or "[]"),
+            "vulns": json.loads(cached["vulns_json"] or "[]"),
         }
+    else:
+        result = await run_consensus_scan(ioc, ioc_type)
 
-    if not get_recent_indicators(RECHECK_BATCH_LIMIT):
-        return {
-            "started": False,
-            "message": "Check at least one IP, domain, URL, or hash first.",
-        }
-
-    task = asyncio.create_task(recheck_saved_indicators())
-    bg_tasks.add(task)
-    task.add_done_callback(bg_tasks.discard)
-
-    return {
-        "started": True,
-        "message": "Re-checking up to 10 recent saved items in the background (spaced 16s apart for VirusTotal rate limits).",
-    }
+    return db.save_manual_check(ioc, ioc_type, group_key, note, result)
